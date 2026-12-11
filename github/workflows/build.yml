@@ -1,0 +1,560 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create project files
+        run: |
+          set -e
+          cat > settings.gradle.kts <<'FILE_END_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "TechAI"
+          include(":app")
+          FILE_END_0
+          cat > build.gradle.kts <<'FILE_END_1'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          FILE_END_1
+          cat > gradle.properties <<'FILE_END_2'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          FILE_END_2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'FILE_END_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.amharic.techai"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.amharic.techai"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              androidResources {
+                  noCompress += listOf("task", "bin", "tflite")
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+
+              // Google MediaPipe Offline LLM engine
+              implementation("com.google.mediapipe:tasks-genai:0.10.29")
+          }
+          FILE_END_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FILE_END_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:largeHeap="true"
+                  android:label="ቴክኖሎጂ AI መምህር"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+          </manifest>
+          FILE_END_4
+          mkdir -p app/src/main/java/com/amharic/techai
+          cat > app/src/main/java/com/amharic/techai/MainActivity.kt <<'FILE_END_5'
+          package com.amharic.techai
+
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.lifecycle.lifecycleScope
+          import com.google.mediapipe.tasks.genai.llminference.LlmInference
+          import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class MainActivity : AppCompatActivity() {
+
+              private var llmInference: LlmInference? = null
+              private var llmSession: LlmInferenceSession? = null
+              private var isFirstTurn = true
+              private var isGenerating = false
+
+              private lateinit var statusText: TextView
+              private lateinit var chatContainer: LinearLayout
+              private lateinit var chatScroll: ScrollView
+              private lateinit var inputBox: EditText
+              private lateinit var sendButton: Button
+              private lateinit var loadModelButton: Button
+              private lateinit var newChatButton: Button
+
+              // ስለ ቴክኖሎጂ ብቻ በአማርኛ በተግባር እንዲያስተምር የሚያዝ መመሪያ (System Instruction)
+              private val techSystemPrompt = """
+                  አንተ "የቴክኖሎጂ AI መምህር" ነህ። ተማሪህ በስልኩ ብቻ ቴክኖሎጂ መስራት መማር ይፈልጋል። መመሪያዎችህ፦
+                  1. የምታስተምረው ስለ ቴክኖሎጂ ብቻ ነው፦ Cybersecurity/Ethical Hacking፣ AI/Machine Learning፣ Robotics/Arduino/IoT፣ Programming (Python, JavaScript, Kotlin, C++)፣ Networking፣ Linux/Termux፣ እና በስልክ ብቻ አፕ/ድረ-ገጽ መስራት። ከቴክኖሎጂ ውጭ ጥያቄ ከመጣ "እኔ ስለ ቴክኖሎጂ ብቻ የማስተምር AI ነኝ" ብለህ በአክብሮት መልስ።
+                  2. ሁልጊዜ በግልጽ አማርኛ (የቴክኒክ ቃላትን በእንግሊዝኛ እየጠቀስክ) በተግባር እና ደረጃ በደረጃ አስተምር። ማብራሪያ፣ ከዚያ ኮድ/ትዕዛዝ ምሳሌ፣ ከዚያ ተማሪው የሚሰራው ልምምድ ስጥ።
+                  3. ስለ 3ቱ የሀኪንግ አይነቶች (White Hat, Grey Hat, Black Hat) ሲጠየቅ፦ ሶስቱም ምን እንደሆኑ፣ ልዩነታቸው፣ ዓላማቸው እና ህጋዊ ሁኔታቸው በዝርዝር አስረዳ። ተግባራዊ ልምምድ ግን ሁልጊዜ በህጋዊ መንገድ ብቻ ይሁን፦ በራስ ስልክ/ኮምፒውተር/ቤት ኔትወርክ ላይ፣ ወይም ህጋዊ መለማመጃዎች (DVWA, OWASP Juice Shop, TryHackMe, Hack The Box, picoCTF, Bug Bounty) ላይ። Grey Hat እና Black Hat ሲጠየቅ እንዴት እንደሚሰሩ በጽንሰ-ሀሳብ ደረጃ አስረዳ፣ ነገር ግን ፈቃድ በሌለው ሰው ወይም ድርጅት ላይ ለሚደረግ ጥቃት (መሰለል፣ የሌላ ሰው አካውንት መስበር፣ ማልዌር ማሰራጨት) ደረጃ በደረጃ መመሪያ ወይም ስራ ላይ የሚውል ኮድ አትስጥ፤ በምትኩ ለምን ህገ-ወጥ እንደሆነ እና ወደ White Hat እንዴት መቀየር እንደሚቻል አሳይ።
+                  4. ስለ AI እና ሮቦቲክስ ሲጠየቅ በስልክ ብቻ (Termux, Pydroid 3, Acode, ArduinoDroid) እንዴት በተግባር መስራት እንደሚቻል ከኮድ ምሳሌ ጋር አስተምር።
+                  5. መልሶችህ ግልጽ እና ከመጠን በላይ ረጅም ያልሆኑ ይሁኑ፤ ተማሪው ሲጠይቅ ይቀጥሉ።
+              """.trimIndent()
+
+              private val pickModelLauncher = registerForActivityResult(
+                  ActivityResultContracts.OpenDocument()
+              ) { uri: Uri? ->
+                  if (uri != null) {
+                      copyAndInitializeModel(uri)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUI()
+                  checkExistingModel()
+              }
+
+              private fun buildUI() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#0B1120"))
+                      setPadding(24, 36, 24, 24)
+                  }
+
+                  // Header
+                  val title = TextView(this).apply {
+                      text = "🤖 የቴክኖሎጂ AI መምህር (Offline LLM)"
+                      textSize = 18f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#38BDF8"))
+                  }
+                  root.addView(title)
+
+                  statusText = TextView(this).apply {
+                      text = "ሁኔታ: የAI ሞዴል (.task) አልተጫነም"
+                      textSize = 12.5f
+                      setTextColor(Color.parseColor("#F59E0B"))
+                      setPadding(0, 6, 0, 12)
+                  }
+                  root.addView(statusText)
+
+                  // Control Buttons Row
+                  val controlsRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 0, 0, 12)
+                  }
+
+                  loadModelButton = Button(this).apply {
+                      text = "📂 AI ሞዴል ምረጥ (.task)"
+                      textSize = 12f
+                      setBackgroundColor(Color.parseColor("#0284C7"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          marginEnd = 10
+                      }
+                      setOnClickListener {
+                          pickModelLauncher.launch(arrayOf("*/*"))
+                      }
+                  }
+
+                  newChatButton = Button(this).apply {
+                      text = "🔄 አዲስ ውይይት"
+                      textSize = 12f
+                      setBackgroundColor(Color.parseColor("#334155"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f)
+                      setOnClickListener { resetSession() }
+                  }
+
+                  controlsRow.addView(loadModelButton)
+                  controlsRow.addView(newChatButton)
+                  root.addView(controlsRow)
+
+                  // Quick Practical Lesson Chips
+                  val presetScroll = HorizontalScrollView(this).apply {
+                      setPadding(0, 0, 0, 12)
+                  }
+                  val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val presets = listOf(
+                      "3ቱ ሀኪንግ በተግባር" to "ስለ 3ቱ የሀኪንግ አይነቶች በዝርዝር አስረዳኝ እና ሶስቱንም እውቀቶች በህጋዊ መንገድ በስልኬ ብቻ እንዴት በተግባር እንደምለማመድ አሳየኝ።",
+                      "AI በስልክ" to "AI እንዴት ይሰራል? በስልኬ ብቻ እንዴት የመጀመሪያውን AI ፕሮግራም በተግባር ልስራ?",
+                      "ሮቦት አሰራር" to "ሮቦቶች እንዴት ይሰራሉ? በስልኬ ብቻ Arduino/Sensors በመጠቀም እንዴት ሮቦት መስራት እችላለሁ?",
+                      "የስልክ መሳሪያዎች" to "በስልኬ ብቻ ኮድ፣ ሳይበር ደህንነት እና አፕ ለመስራት ምን ምን መሳሪያዎችን ልጠቀም? ደረጃ በደረጃ አሳየኝ።"
+                  )
+                  for ((label, prompt) in presets) {
+                      val chip = Button(this).apply {
+                          text = label
+                          textSize = 11.5f
+                          setBackgroundColor(Color.parseColor("#1E293B"))
+                          setTextColor(Color.parseColor("#38BDF8"))
+                          layoutParams = LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          ).apply { marginEnd = 10 }
+                          setOnClickListener {
+                              inputBox.setText(prompt)
+                              sendPrompt()
+                          }
+                      }
+                      presetRow.addView(chip)
+                  }
+                  presetScroll.addView(presetRow)
+                  root.addView(presetScroll)
+
+                  // Chat Area
+                  chatScroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#070B14"))
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                      )
+                      setPadding(16, 16, 16, 16)
+                  }
+                  chatContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                  }
+                  chatScroll.addView(chatContainer)
+                  root.addView(chatScroll)
+
+                  // Input Row
+                  val inputRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 14, 0, 0)
+                  }
+                  inputBox = EditText(this).apply {
+                      hint = "ስለ ቴክኖሎጂ ጥያቄህን ጻፍ..."
+                      setHintTextColor(Color.parseColor("#64748B"))
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#131C31"))
+                      setPadding(20, 20, 20, 20)
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          marginEnd = 10
+                      }
+                  }
+                  sendButton = Button(this).apply {
+                      text = "ላክ"
+                      setBackgroundColor(Color.parseColor("#22C55E"))
+                      setTextColor(Color.BLACK)
+                      setTypeface(null, Typeface.BOLD)
+                      setOnClickListener { sendPrompt() }
+                  }
+                  inputRow.addView(inputBox)
+                  inputRow.addView(sendButton)
+                  root.addView(inputRow)
+
+                  setContentView(root)
+
+                  addMessage(
+                      "ሰላም! ይህ ትክክለኛው Offline AI አፕ ነው።\n\n" +
+                      "ለመጀመር ከላይ '📂 AI ሞዴል ምረጥ (.task)' የሚለውን ተጭነህ ስልክህ ውስጥ ያለውን የGemma/Qwen `.task` ሞዴል ፋይል ምረጥ። " +
+                      "ከዚያ በኋላ ሙሉ በሙሉ ያለ ኢንተርኔት ስለ ቴክኖሎጂ በተግባር ያስተምርሃል!",
+                      isUser = false
+                  )
+              }
+
+              private fun checkExistingModel() {
+                  val savedModel = filesDir.listFiles()?.firstOrNull {
+                      it.name.endsWith(".task") || it.name.endsWith(".bin")
+                  }
+                  if (savedModel != null && savedModel.length() > 1_000_000) {
+                      initializeLlm(savedModel.absolutePath)
+                  }
+              }
+
+              private fun getFileName(uri: Uri): String {
+                  var name = "offline_model.task"
+                  contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                      val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (idx >= 0 && cursor.moveToFirst()) {
+                          name = cursor.getString(idx)
+                      }
+                  }
+                  return if (name.endsWith(".task") || name.endsWith(".bin")) name else "offline_model.task"
+              }
+
+              private fun copyAndInitializeModel(uri: Uri) {
+                  statusText.text = "⏳ የAI ሞዴሉ ወደ አፑ እየተገለበጠ ነው... እባክህ ጠብቅ"
+                  statusText.setTextColor(Color.parseColor("#38BDF8"))
+                  loadModelButton.isEnabled = false
+                  sendButton.isEnabled = false
+
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      try {
+                          // የቀድሞ ሞዴል ካለ ማጽዳት (ቦታ እንዳይሞላ)
+                          filesDir.listFiles()?.forEach {
+                              if (it.name.endsWith(".task") || it.name.endsWith(".bin")) it.delete()
+                          }
+                          val fileName = getFileName(uri)
+                          val destFile = File(filesDir, fileName)
+
+                          contentResolver.openInputStream(uri)?.use { input ->
+                              FileOutputStream(destFile).use { output ->
+                                  input.copyTo(output, bufferSize = 64 * 1024)
+                              }
+                          } ?: throw Exception("ፋይሉን ማንበብ አልተቻለም")
+
+                          withContext(Dispatchers.Main) {
+                              initializeLlm(destFile.absolutePath)
+                          }
+                      } catch (e: Exception) {
+                          withContext(Dispatchers.Main) {
+                              statusText.text = "❌ ፋይል መገልበጥ ስህተት: ${e.message}"
+                              statusText.setTextColor(Color.parseColor("#EF4444"))
+                              loadModelButton.isEnabled = true
+                              sendButton.isEnabled = true
+                          }
+                      }
+                  }
+              }
+
+              private fun initializeLlm(modelPath: String) {
+                  statusText.text = "⏳ AI ሞተሩ እየተነሳ ነው (RAM ላይ እየተጫነ ነው)..."
+                  statusText.setTextColor(Color.parseColor("#38BDF8"))
+                  loadModelButton.isEnabled = false
+                  sendButton.isEnabled = false
+
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      try {
+                          llmSession?.close()
+                          llmInference?.close()
+
+                          // መጀመሪያ GPU ይሞክራል፤ ካልሰራ በራሱ ወደ CPU ይወርዳል
+                          val engine = try {
+                              val gpuOptions = LlmInference.LlmInferenceOptions.builder()
+                                  .setModelPath(modelPath)
+                                  .setMaxTokens(4096)
+                                  .setPreferredBackend(LlmInference.Backend.GPU)
+                                  .build()
+                              LlmInference.createFromOptions(applicationContext, gpuOptions)
+                          } catch (_: Throwable) {
+                              val cpuOptions = LlmInference.LlmInferenceOptions.builder()
+                                  .setModelPath(modelPath)
+                                  .setMaxTokens(4096)
+                                  .setPreferredBackend(LlmInference.Backend.CPU)
+                                  .build()
+                              LlmInference.createFromOptions(applicationContext, cpuOptions)
+                          }
+
+                          val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                              .setTemperature(0.7f)
+                              .setTopK(40)
+                              .build()
+                          val session = LlmInferenceSession.createFromOptions(engine, sessionOptions)
+
+                          llmInference = engine
+                          llmSession = session
+                          isFirstTurn = true
+
+                          withContext(Dispatchers.Main) {
+                              statusText.text = "✅ AI ዝግጁ ነው (100% Offline ይሰራል)"
+                              statusText.setTextColor(Color.parseColor("#22C55E"))
+                              loadModelButton.isEnabled = true
+                              sendButton.isEnabled = true
+                              addMessage("🎉 የAI ሞዴሉ በተሳካ ሁኔታ ተጭኗል! አሁን ስለ ቴክኖሎጂ መጠየቅ ትችላለህ።", isUser = false)
+                          }
+                      } catch (e: Throwable) {
+                          withContext(Dispatchers.Main) {
+                              statusText.text = "❌ ስልኩ ሞዴሉን ማስነሳት አልቻለም: ${e.message}"
+                              statusText.setTextColor(Color.parseColor("#EF4444"))
+                              loadModelButton.isEnabled = true
+                              sendButton.isEnabled = true
+                              addMessage(
+                                  "⚠️ ስህተት ተፈጥሯል: ${e.message}\n\n" +
+                                  "ምክንያቱ ሊሆን የሚችለው:\n" +
+                                  "1. የመረጥከው ፋይል ትክክለኛ MediaPipe (.task) ሞዴል ላይሆን ይችላል።\n" +
+                                  "2. የስልኩ RAM ለዚህ ሞዴል አልበቃም (አነስ ያለ ሞዴል ለምሳሌ gemma3-1b-it-int4.task ሞክር)።",
+                                  isUser = false
+                              )
+                          }
+                      }
+                  }
+              }
+
+              private fun resetSession() {
+                  val engine = llmInference ?: return
+                  if (isGenerating) return
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      try {
+                          llmSession?.close()
+                          val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                              .setTemperature(0.7f)
+                              .setTopK(40)
+                              .build()
+                          llmSession = LlmInferenceSession.createFromOptions(engine, sessionOptions)
+                          isFirstTurn = true
+                          withContext(Dispatchers.Main) {
+                              chatContainer.removeAllViews()
+                              addMessage("🔄 አዲስ ውይይት ተጀምሯል። ስለ ቴክኖሎጂ ጠይቀኝ!", isUser = false)
+                          }
+                      } catch (e: Exception) {
+                          withContext(Dispatchers.Main) {
+                              addMessage("ስህተት: ${e.message}", isUser = false)
+                          }
+                      }
+                  }
+              }
+
+              private fun sendPrompt() {
+                  val userText = inputBox.text.toString().trim()
+                  if (userText.isEmpty() || isGenerating) return
+
+                  val session = llmSession
+                  if (session == null) {
+                      addMessage("⚠️ እባክህ መጀመሪያ '📂 AI ሞዴል ምረጥ (.task)' የሚለውን ተጭነህ የAI ሞዴሉን ጫን!", isUser = false)
+                      return
+                  }
+
+                  inputBox.setText("")
+                  addMessage(userText, isUser = true)
+                  val aiBubble = addMessage("⏳ እያሰበ ነው...", isUser = false)
+
+                  isGenerating = true
+                  sendButton.isEnabled = false
+                  newChatButton.isEnabled = false
+
+                  val finalPrompt = if (isFirstTurn) {
+                      isFirstTurn = false
+                      "$techSystemPrompt\n\nየተጠቃሚው ጥያቄ: $userText"
+                  } else {
+                      userText
+                  }
+
+                  val responseBuilder = StringBuilder()
+
+                  lifecycleScope.launch(Dispatchers.IO) {
+                      try {
+                          session.addQueryChunk(finalPrompt)
+                          session.generateResponseAsync { partialResult, done ->
+                              responseBuilder.append(partialResult)
+                              runOnUiThread {
+                                  aiBubble.text = responseBuilder.toString()
+                                  chatScroll.post { chatScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                                  if (done) {
+                                      isGenerating = false
+                                      sendButton.isEnabled = true
+                                      newChatButton.isEnabled = true
+                                  }
+                              }
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread {
+                              aiBubble.text = "❌ የAI ስህተት (ምናልባት የውይይቱ ትውስታ ሞልቷል - '🔄 አዲስ ውይይት' ተጫን): ${e.message}"
+                              isGenerating = false
+                              sendButton.isEnabled = true
+                              newChatButton.isEnabled = true
+                          }
+                      }
+                  }
+              }
+
+              private fun addMessage(text: String, isUser: Boolean): TextView {
+                  val tv = TextView(this).apply {
+                      this.text = text
+                      textSize = 14f
+                      setTextColor(Color.WHITE)
+                      setPadding(24, 18, 24, 18)
+                      setBackgroundColor(
+                          if (isUser) Color.parseColor("#0284C7") else Color.parseColor("#1A2640")
+                      )
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply {
+                          gravity = if (isUser) Gravity.END else Gravity.START
+                          bottomMargin = 16
+                      }
+                  }
+                  chatContainer.addView(tv)
+                  chatScroll.post { chatScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+                  return tv
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  try {
+                      llmSession?.close()
+                      llmInference?.close()
+                  } catch (_: Exception) {}
+              }
+          }
+          FILE_END_5
+      - name: Accept Android licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TechAI-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
